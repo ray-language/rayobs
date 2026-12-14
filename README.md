@@ -27,6 +27,25 @@ rayobs logs [--service S] [--trace ID] [--level L] [--grep TEXT] [--since 1h] [-
 rayobs trace ID [--since 1d]
 rayobs query 'name{k="v"}' [--fn last|avg|min|max|rate] [--step 1m] [--since 1h] [--sum]
 rayobs blast [--api URL] [-n LINES] [-c CLIENTS] [-b LINES_PER_REQUEST]
+rayobs mcp [--api URL] [--token T]
+```
+
+## MCP
+
+`rayobs mcp` es un servidor [MCP](https://modelcontextprotocol.io) por stdio sobre el API de un
+rayobs en marcha: un asistente o un agente lee los logs, las métricas y las trazas para
+investigar un incidente. Todas las herramientas son de solo lectura y contestan texto pensado para
+un modelo (una línea por log, una serie como hora y valor), no el JSON del API.
+
+| Herramienta | Qué hace |
+|---|---|
+| `search_logs` | por servicio, nivel, texto y traza, en una ventana (`since`, o `from` y `to`) |
+| `query_metrics` | series con `last`, `avg`, `min`, `max` o `rate`, por paso; `up` dice qué objetivos responden |
+| `get_trace` | una traza como árbol de spans, con sus logs |
+| `ingest_stats` | lo que ha guardado cada escritor |
+
+```sh
+claude mcp add rayobs -- /ruta/a/rayobs mcp --api http://127.0.0.1:9400
 ```
 
 ## Estado
@@ -45,7 +64,7 @@ rayobs blast [--api URL] [-n LINES] [-c CLIENTS] [-b LINES_PER_REQUEST]
 | Índices dentro de un segmento, compresión, varias réplicas | ➖ v2 |
 | Que raycall, raygate y raylb envíen sus spans | ➖ v2 (hoy propagan `traceparent` y nadie los exporta) |
 
-Pruebas: 6 tests (`make test`, `make test-native`), en VM y nativo. Y `make interop` (8
+Pruebas: 7 tests (`make test`, `make test-native`), en VM y nativo, uno de ellos las herramientas MCP sobre un rayobs de verdad. Y `make interop` (8
 comprobaciones) con el binario real de raystat: corre bajo `rayobs ship`, rayobs le hace scraping cada
 segundo, `raystat blast` le manda 32 000 líneas statsd, y el contador guardado tiene que crecer
 exactamente 32 000. Además llegan sus logs, una traza vuelve como árbol, y al parar `ship` se para
@@ -58,6 +77,7 @@ src/main.ray     la línea de órdenes: serve, ship, logs, trace, query, blast
 src/config.ray   rayobs.toml: dirección, datos, retención, objetivos
 src/server.ray   todo junto: un escritor por señal, un scraper por objetivo, el API
 src/api.ray      el API (JSON)
+src/mcpserver.ray el servidor MCP (`mcp/serve`) sobre el API
 src/store.ray    el almacén: segmentos por hora, el escritor con commit agrupado, el escaneo
 src/ingest.ray   de lo que llega a registros: logs, spans, páginas de exposición
 src/prom.ray     el formato de exposición de Prometheus

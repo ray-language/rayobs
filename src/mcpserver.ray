@@ -1,0 +1,216 @@
+//! rayobs over MCP (`rayobs mcp`): an assistant or an agent reads the logs, metrics and traces of
+//! a running rayobs through its HTTP API. Every tool is read-only; the answers are text made for
+//! a model to read (one log per line, a series as time and value), not the API's JSON.
+
+import std/json;
+import std/time;
+import std/url;
+import net/http;
+import mcp/serve;
+from std/json import Json;
+from mcp/serve import Provider;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `rayobs stores the logs, metrics and traces of a group of services. Every read takes a time window: since (15m, 6h, 2d; default 1h) or from and to (RFC 3339 or epoch ms), which is what you want for an incident. Start wide (errors of every service, the 'up' metric) and narrow down; a log line with a trace id leads to get_trace.`;
+
+const RANGE: string = `"since":{"type":"string","description":"How far back: 15m, 6h, 2d. Default 1h"},
+"from":{"type":"string","description":"Start, RFC 3339 or epoch ms (instead of since)"},
+"to":{"type":"string","description":"End, RFC 3339 or epoch ms (default now)"}`;
+
+fn logs_schema() -> string {
+    `{"type":"object","properties":{
+"service":{"type":"string"},
+"level":{"type":"string","description":"debug, info, warn, error"},
+"text":{"type":"string","description":"Text the line must contain"},
+"trace_id":{"type":"string"},
+${RANGE},
+"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"The newest N, default 100"}}}`
+}
+
+fn query_schema() -> string {
+    `{"type":"object","properties":{
+"selector":{"type":"string","description":"A metric and optional labels in braces, as in Prometheus: up, http_requests_total{route=\\"/\\"}"},
+"fn":{"type":"string","enum":["last","avg","min","max","rate"],"description":"Per step; rate for counters. Default last"},
+"step":{"type":"string","description":"Bucket size: 1m, 5m. Default 1m"},
+"sum":{"type":"boolean","description":"Add the series together"},
+${RANGE}},
+"required":["selector"]}`
+}
+
+const TRACE_SCHEMA: string = `{"type":"object","properties":{
+"trace_id":{"type":"string","description":"32 hex digits"},
+"since":{"type":"string","description":"Default 1d"}},
+"required":["trace_id"]}`;
+
+/// Where the API is, and its bearer token.
+pub struct Api {
+    base: string,
+    token: string,
+}
+
+fn get(a: Api, path: string) -> Result<Json, string> {
+    let h = if (a.token == "") { [] } else { [("Authorization", "Bearer ${a.token}")] };
+    let r = http.request_pairs("GET", a.base + path, bytes_of([]), h, 30000)?;
+    let j = json.parse(from_utf8(r.body).unwrap_or("{}"))
+        .map_err(fn(e: string) -> string { "rayobs answered ${r.status} without JSON" })?;
+    if (r.status != 200) {
+        return Result.Err("rayobs: ${r.status} ${json.get_string(j, "error").unwrap_or("")}");
+    }
+    Result.Ok(j)
+}
+
+fn arg(args: Json, key: string) -> string {
+    match (json.member(args, key)) {
+        Option.Some(Json.JStr(s)) => s,
+        Option.Some(Json.JNum(n)) => to_string(n as int),
+        Option.Some(Json.JBool(b)) => if (b) { "1" } else { "" },
+        _ => "",
+    }
+}
+
+/// The query string of the arguments that are set: (argument, parameter).
+fn query(args: Json, names: [(string, string)]) -> string {
+    var out: [string] = [];
+    for (k, p) in names {
+        let v = arg(args, k);
+        if (v != "") {
+            out.push("${p}=${url.url_encode(v)}");
+        }
+    }
+    join(out, "&")
+}
+
+const RANGE_PARAMS: [(string, string)] = [("since", "since"), ("from", "from"), ("to", "to")];
+
+/// One log as a line: time, level, service, message, and the trace when it has one.
+pub fn log_line(l: Json) -> string {
+    let ts = json.get_string(l, "ts").unwrap_or("");
+    let level = json.get_string(l, "level").unwrap_or("").to_upper();
+    let svc = json.get_string(l, "service").unwrap_or("");
+    let msg = json.get_string(l, "msg").unwrap_or("");
+    let tr = json.get_string(l, "trace_id").unwrap_or("");
+    let suffix = if (tr == "") { "" } else { " [trace ${tr}]" };
+    "${ts} ${level} ${svc}: ${msg}${suffix}"
+}
+
+pub fn search_logs(a: Api, args: Json) -> Result<string, string> {
+    let qs = query(
+        args,
+        [
+            ("service", "service"),
+            ("level", "level"),
+            ("text", "q"),
+            ("trace_id", "trace_id"),
+            ("limit", "limit")
+        ] + RANGE_PARAMS
+    );
+    let logs = json.get_array(get(a, "/v1/logs?${qs}")?, "logs").unwrap_or([]);
+    if (logs.len() == 0) {
+        return Result.Ok("No logs match.");
+    }
+    let lines = logs.map(fn(l: Json) -> string { log_line(l) });
+    Result.Ok("${logs.len()} log(s), oldest first:\n" + join(lines, "\n"))
+}
+
+/// The most points of a series that go back to the model.
+const MAX_POINTS: int = 120;
+
+pub fn query_metrics(a: Api, args: Json) -> Result<string, string> {
+    if (arg(args, "selector") == "") {
+        return Result.Err("'selector' is required");
+    }
+    let qs = query(
+        args,
+        [("selector", "m"), ("fn", "fn"), ("step", "step"), ("sum", "sum")] + RANGE_PARAMS
+    );
+    let series = json.get_array(get(a, "/v1/query?${qs}")?, "series").unwrap_or([]);
+    if (series.len() == 0) {
+        return Result.Ok("No series match.");
+    }
+    var out: [string] = ["${series.len()} series:"];
+    for s in series {
+        let pts = json.get_array(s, "points").unwrap_or([]);
+        out.push("{${json.get_string(s, "labels").unwrap_or("")}} ${pts.len()} point(s)");
+        let shown = if (pts.len() > MAX_POINTS) {
+            out.push("  (the last ${MAX_POINTS})");
+            pts.slice(pts.len() - MAX_POINTS, pts.len())
+        } else {
+            pts
+        };
+        for p in shown {
+            let t = json.as_int(json.at(p, 0).unwrap_or(Json.JNull)).unwrap_or(0);
+            let v = json.as_float(json.at(p, 1).unwrap_or(Json.JNull)).unwrap_or(0.0);
+            out.push("  ${time.to_iso8601(time.from_epoch_millis(t))} ${v}");
+        }
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn get_trace(a: Api, args: Json) -> Result<string, string> {
+    let id = arg(args, "trace_id");
+    if (id == "") {
+        return Result.Err("'trace_id' is required");
+    }
+    let j = get(a, "/v1/traces/${url.url_encode(id)}?${query(args, [("since", "since")])}")?;
+    let spans = json.get_array(j, "spans").unwrap_or([]);
+    if (spans.len() == 0) {
+        return Result.Ok("No spans for trace ${id}.");
+    }
+    var out: [string] = ["trace ${id}: ${spans.len()} span(s)"];
+    for s in spans {
+        let indent = "  ".repeat(json.get_int(s, "depth").unwrap_or(0));
+        let start = json.get_int(s, "start_ms").unwrap_or(0);
+        let status = json.get_string(s, "status").unwrap_or("ok");
+        out.push(
+            "${indent}${json.get_string(s, "service").unwrap_or("")} ${json.get_string(s, "name").unwrap_or("")} at ${time.to_iso8601(time.from_epoch_millis(start))}, ${json.get_float(s, "duration_ms").unwrap_or(0.0)} ms, ${status}"
+        );
+    }
+    let logs = json.get_array(j, "logs").unwrap_or([]);
+    if (logs.len() > 0) {
+        out.push("logs:");
+        for l in logs {
+            out.push(log_line(l));
+        }
+    }
+    Result.Ok(join(out, "\n"))
+}
+
+pub fn stats(a: Api) -> Result<string, string> {
+    Result.Ok(json.stringify(get(a, "/v1/stats")?))
+}
+
+/// The provider for the rayobs whose API is `a`.
+pub fn build(a: Api) -> Provider {
+    var p = serve.provider("rayobs", VERSION);
+    p.instructions = INSTRUCTIONS;
+    serve.read_only_tool(
+        p,
+        "search_logs",
+        "Logs by service, level, text and trace id in a time window; the newest N, printed oldest first, one per line.",
+        logs_schema(),
+        fn(args: Json) -> Result<string, string> { search_logs(a, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "query_metrics",
+        "Metric series in a time window, one value per step (last, avg, min, max, or rate for counters). The scrape adds up (1 reachable, 0 not) for every target.",
+        query_schema(),
+        fn(args: Json) -> Result<string, string> { query_metrics(a, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "get_trace",
+        "A trace as a tree of spans (service, operation, start, duration, status) with the logs that carry its id.",
+        TRACE_SCHEMA,
+        fn(args: Json) -> Result<string, string> { get_trace(a, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "ingest_stats",
+        "What each writer (logs, spans, metrics) has stored: records, segments, bytes.",
+        "",
+        fn(args: Json) -> Result<string, string> { stats(a) }
+    );
+    p
+}

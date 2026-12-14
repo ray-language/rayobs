@@ -8,7 +8,9 @@ import std/url;
 import net/http;
 import net/webserver;
 import config;
+import mcpserver;
 import server;
+import mcp/serve;
 
 const VERSION: string = "0.1.0";
 
@@ -21,6 +23,7 @@ fn usage() -> string {
   rayobs logs [--service S] [--trace ID] [--level L] [--grep TEXT] [--since 1h] [--limit 100]
   rayobs trace ID [--since 1d]                 the spans as a waterfall, then the logs
   rayobs query 'name{k="v"}' [--fn rate] [--step 1m] [--since 1h] [--sum]
+  rayobs mcp [--api URL]                       MCP over stdio: logs, metrics and traces for an agent
   rayobs blast [--api URL] [-n LINES] [-c CLIENTS] [-b LINES_PER_REQUEST]
                   ingestion load: lines/s through the API
   --api URL (RAYOBS_API, default http://127.0.0.1:9400), --token T (RAYOBS_TOKEN)
@@ -337,6 +340,16 @@ fn main() -> int {
         "trace" => trace(argv),
         "query" => query(argv),
         "blast" => blast(argv),
+        "mcp" => Result.Ok(
+            serve.stdio(
+                mcpserver.build(
+                    mcpserver.Api {
+                        base: api(argv),
+                        token: flag(argv, "--token", env_or("RAYOBS_TOKEN", ""))
+                    }
+                )
+            )
+        ),
         "--version" => {
             print(VERSION);
             Result.Ok(0)

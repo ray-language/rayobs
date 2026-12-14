@@ -1,0 +1,100 @@
+// rayobs over MCP: a real rayobs with logs, a trace and a pushed metric, read through the MCP
+// provider exactly as a client would (JSON-RPC lines in, lines out).
+
+import std/fs;
+import std/json;
+import std/net;
+import std/time;
+import net/http;
+import net/log;
+import net/trace;
+import mcp/serve;
+import config;
+import mcpserver;
+import server;
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+/// The text and isError of a tools/call.
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+fn post(port: int, path: string, body: string) -> int {
+    http.request_pairs("POST", "http://127.0.0.1:${port}${path}", body.to_bytes(), [], 10000)
+        .unwrap().status
+}
+
+@test
+fn an_agent_reads_logs_metrics_and_traces() {
+    let data = fs.make_temp_dir("rayobs-mcp").unwrap();
+    let cfg = config.parse(`
+[server]
+listen = "127.0.0.1:0"
+data = "${data}"
+commit_ms = 0
+`).unwrap();
+    let r = server.start(cfg, net.tcp_listen("127.0.0.1", 0).unwrap()).unwrap();
+    let tr = trace.new_trace();
+    let now_iso = time.to_iso8601(time.now_utc());
+    let lg = log.with_trace(log.logger("orders"), tr.trace_id);
+    let lines = [
+        log.render(log.info(lg, "order received"), now_iso),
+        log.render(log.error(lg, "payment declined"), now_iso),
+        log.render(log.info(log.logger("inventory"), "stock checked"), now_iso)
+    ];
+    assert_eq(post(r.port, "/v1/logs", join(lines, "\n")), 200);
+    let start = time.now() - 50;
+    let spans = `[{"trace_id":"${tr.trace_id}","span_id":"a000000000000001","parent_id":"","service":"front","name":"GET /checkout","start_ms":${start},"duration_ms":42.5},{"trace_id":"${tr.trace_id}","span_id":"a000000000000002","parent_id":"a000000000000001","service":"orders","name":"create","start_ms":${start + 2},"duration_ms":30.0,"status":"error"}]`;
+    assert_eq(post(r.port, "/v1/spans", spans), 200);
+    assert_eq(post(r.port, "/v1/metrics?job=batch", "# TYPE rows gauge\nrows 1200\n"), 200);
+
+    let p = mcpserver.build(mcpserver.Api { base: "http://127.0.0.1:${r.port}", token: "" });
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    for name in ["search_logs", "query_metrics", "get_trace", "ingest_stats"] {
+        assert(list.contains(`"name":"${name}"`));
+    }
+    assert(list.contains(`"readOnlyHint":true`));
+
+    let (errors, failed) = call(p, "search_logs", `{"level":"error","since":"1h"}`);
+    assert(!failed);
+    assert(errors.starts_with("1 log(s), oldest first:\n"));
+    assert(errors.contains("ERROR orders: payment declined [trace ${tr.trace_id}]"));
+    let (none, _) = call(p, "search_logs", `{"service":"nobody"}`);
+    assert_eq(none, "No logs match.");
+    let (window, _) = call(p, "search_logs", `{"from":"0","to":"1"}`);
+    assert_eq(window, "No logs match.");
+
+    let (rows, _) = call(p, "query_metrics", `{"selector":"rows","fn":"max","since":"10m"}`);
+    assert(rows.starts_with("1 series:\n{job=\"batch\"}"));
+    assert(rows.contains(" 1200"));
+    let (missing, bad) = call(p, "query_metrics", "{}");
+    assert(bad);
+    assert(missing.contains("selector"));
+
+    let (tree, _) = call(p, "get_trace", `{"trace_id":"${tr.trace_id}"}`);
+    assert(tree.starts_with("trace ${tr.trace_id}: 2 span(s)"));
+    assert(tree.contains("\n  orders create at "));
+    assert(tree.contains("30 ms, error"));
+    assert(tree.contains("logs:\n"));
+    let (short, short_failed) = call(p, "get_trace", `{"trace_id":"abc"}`);
+    assert(short_failed);
+    assert(short.contains("32 hex digits"));
+
+    let (st, _) = call(p, "ingest_stats", "{}");
+    assert(st.contains("\"logs\""));
+    server.stop(r);
+
+    // Nobody there: an error the model can read, not a crash.
+    let gone = mcpserver.build(mcpserver.Api { base: "http://127.0.0.1:${r.port}", token: "" });
+    let (down, down_failed) = call(gone, "ingest_stats", "{}");
+    assert(down_failed);
+    assert(down != "");
+    fs.remove_all(data);
+}
